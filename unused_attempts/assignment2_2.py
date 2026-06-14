@@ -33,13 +33,13 @@ MY_PEER_PK = bytes.fromhex(
     "307e301006072a8648ce3d020106052b81040024036a0004015dfcc38f77c3f489f715f210d18fad35f315070282a1265b6994f4574b6c504bb592fbdf1a64f750ab3c8a5cfd125cc78b2fd40060835b78c17cb5f53d8e3626edc200630359a15acff13ce97eacf3e969b97fb62afbaee8f0d1495eddee367352e0e33d25d90d")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-KEY_PATH = os.path.join(BASE_DIR, ".", "my_peer_key.pem")
+KEY_PATH = os.path.join(BASE_DIR, "..", "my_peer_key.pem")
 
 
 # ---------------------
 
 def sign_with_private_key(nonce: bytes):
-    with open("my_peer_key.pem", "rb") as key_file:
+    with open("../my_peer_key.pem", "rb") as key_file:
         private_key = default_eccrypto.key_from_private_bin(key_file.read())
 
     return default_eccrypto.create_signature(private_key, nonce)

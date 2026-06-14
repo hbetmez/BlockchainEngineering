@@ -36,7 +36,7 @@ MY_PEER_PK = bytes.fromhex(
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-KEY_PATH = os.path.join(BASE_DIR, ".", "halil_key.pem")
+KEY_PATH = os.path.join(BASE_DIR, "../keys", "halil_key.pem")
 # ---------------------
 
 # logging

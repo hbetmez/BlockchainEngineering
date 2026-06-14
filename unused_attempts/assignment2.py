@@ -32,7 +32,7 @@ PEER3_PK = bytes.fromhex(
 
 GROUP_ID = "da32f81bd9ac8a93"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-KEY_PATH = os.path.join(BASE_DIR, ".", "my_peer_key.pem")
+KEY_PATH = os.path.join(BASE_DIR, "..", "my_peer_key.pem")
 
 # disable logging
 
@@ -44,7 +44,7 @@ logging.getLogger("PoWCommunity").setLevel(logging.CRITICAL)
 # ---------------------
 
 def sign_with_private_key(nonce: bytes):
-    with open("my_peer_key.pem", "rb") as key_file:
+    with open("../my_peer_key.pem", "rb") as key_file:
         private_key = default_eccrypto.key_from_private_bin(key_file.read())
 
     return private_key.sign(nonce)

@@ -32,23 +32,17 @@ SERVER_KEY_HEX = (
 
 # ── Payloads ──────────────────────────────────────────────────────────────────
 
-# Outgoing — we construct it, DataClassPayloadWID is fine
 @dataclass
 class RegisterPayload(DataClassPayloadWID):
-    """message_id = 1 — register the group."""
+    """message_id = 1 : register the group."""
     msg_id = 1
     member1_key: bytes
     member2_key: bytes
     member3_key: bytes
 
-
-# Incoming — use plain VariablePayload with explicit format_list.
-# "?" = bool, "4H" = varlenH bytes field (2-byte length prefix).
-# Do NOT use DataClassPayloadWID for payloads you receive — the dataclass
-# __init__ signature confuses from_unpack_list in some IPv8 versions.
 class RegisterResponsePayload(
     Payload):
-    """message_id = 2 — server reply."""
+    """message_id = 2 : server reply."""
     msg_id = 2
     format_list = ["?", "varlenH", "varlenH"]
     names       = ["success", "group_id", "message"]
