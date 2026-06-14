@@ -1,7 +1,6 @@
 """test_ledger_store.py -- exercises ledger_store.py end to end.
 
-run it with `python3 test_ledger_store.py`. no IPv8, no network, no mining: the
-blocks here are synthetic bytes, which is all the storage layer cares about. it
+No network needed to run: the blocks here are synthetic bytes, which is all the storage layer cares about. it
 checks writes/reads, account overwrites, a clean reopen, recovery from a torn
 write, compaction shrinking the disk, and body pruning that keeps headers.
 """
