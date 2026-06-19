@@ -27,20 +27,24 @@ def install_unsupported_curve_filter():
 
 
 
-"""Lab 3: Proof-of-Work blockchain over IPv8.
+"""
+Lab 3: Proof-of-Work blockchain over IPv8.
 
-A single node implementation. Every group member runs this SAME file. Nodes:
-  * register their blockchain community with the Lab 3 server (Registration overlay),
-  * answer the server's queries (Submit Transaction / Get Chain Height / Get Block),
-  * mine blocks continuously, gossip them to teammates, and converge on one chain
-    via the longest-chain rule (with a deterministic tie-break).
+A single node implementation. Every group member runs almost the same file. Only one person registers
+the group with the server, which happens with RegistrationCommunity.started (others have this commented out).
+The code conceptually does the following:
+    1. One node registers the group with the Registration community
+    2. All nodes join the blockchain community.
+    3. Then nodes start mining blocks, gossiping them to teammates, and converging on one chain via the 
+    longest-chain rule (or most work done, in the case that the adaptive difficulty is used).
+    4. The server sends transactions or other tests, to which we respond. The transactions are added to the mempool
+    of the member that receives them, and then gossiped to teammates.
 
-Per-instance differences (UDP port + key file) come from environment variables so
-the exact same code runs as 3 local test nodes or as the 3 real group nodes:
-
-    IPV8_PORT=8090 IPV8_KEY=../my_peer_key.pem python3 "assignment_3 (1).py"
-    IPV8_PORT=8091 IPV8_KEY=../halil_key.pem   python3 "assignment_3 (1).py"
-    IPV8_PORT=8092 IPV8_KEY=../backup_key.pem  python3 "assignment_3 (1).py"
+We use environment variables for global variables, so that the code can be run in 3 separate terminals with 
+different ports and keys. For example:
+    IPV8_PORT=8090 IPV8_KEY=../matei_key.pem python3 "assignment_3.py"
+    IPV8_PORT=8091 IPV8_KEY=../halil_key.pem python3 "assignment_3.py"
+    IPV8_PORT=8092 IPV8_KEY=../francesco_key.pem python3 "assignment_3.py"
 """
 
 import asyncio
@@ -59,32 +63,27 @@ from ipv8.peerdiscovery.network import PeerObserver
 from ipv8.util import run_forever
 from ipv8_service import IPv8
 
-# ===========================================================================
-# CONFIG  ---  >>> FILL IN YOUR GROUP'S AGREED VALUES BEFORE THE GRADED RUN <<<
-# All 3 nodes MUST use byte-identical GROUP_ID, BLOCKCHAIN_COMMUNITY_ID and the
-# genesis convention (see Chain._genesis). The defaults below let you test
-# locally immediately; swap them for the real values for grading.
-# ===========================================================================
+# all nodes use the same group_id
 GROUP_ID = os.environ.get("GROUP_ID", "dcffec1a6aabde90")
 
-# The 20-byte community id of YOUR blockchain (the one you register with the server).
-# MUST be the same on all 3 nodes and different from the registration community.
-BLOCKCHAIN_COMMUNITY_ID = b"Lab3-Grp-Blockchain2"        # 20 bytes -- replace for grading
+# Same 20-byte community ID for all nodes in the group
+BLOCKCHAIN_COMMUNITY_ID = b"Lab3-Grp-Blockchain2"
 
-# Registration overlay where the server lives (fixed by the assignment).
+# Community ID of the Registration overlay
 REGISTRATION_COMMUNITY_ID = bytes.fromhex("4c616233426c6f636b636861696e323032365057")
 
-# Lab 3 server public key (key_to_bin, 74 bytes).
+# The public key of the server
 SERVER_PUBLIC_KEY = bytes.fromhex(
     "4c69624e61434c504b3ae3fc099fb56ca3b5e1de9a1c843387f2acdbb78b1bd4350ffde518068a0d246"
     "344b10d0d8c355fd0d76873e7d7f7838f3715e025af08f791324495e083331ce6"
 )
 
-DIFFICULTY = int(os.environ.get("DIFFICULTY", "22"))    # leading zero bits per mined block
-TXS_PER_BLOCK = 10                                       # max txs pulled from the mempool
-MINE_CHUNK = 20000                                       # hashes per cooperative slice
-MINE_START_DELAY = 3.0                                   # let peer discovery begin first
+DIFFICULTY = int(os.environ.get("DIFFICULTY", "22"))
+TXS_PER_BLOCK = 10 # the max number of txs pulled from the mempool
+MINE_CHUNK = 20000 # number of nonces to try per task before yielding to the event loop
+MINE_START_DELAY = 3.0 # time to wait for peers to be discovered before mining
 
+# Directories for the base, the key, and the port number
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 KEY_PATH = os.environ.get("IPV8_KEY", os.path.join(BASE_DIR, "../keys", "my_peer_key.pem"))
 PORT = int(os.environ.get("IPV8_PORT", "8090"))
@@ -93,6 +92,7 @@ assert len(BLOCKCHAIN_COMMUNITY_ID) == 20, "BLOCKCHAIN_COMMUNITY_ID must be exac
 assert len(REGISTRATION_COMMUNITY_ID) == 20, "REGISTRATION_COMMUNITY_ID must be exactly 20 bytes"
 
 
+# Peer public keys
 # H
 PEER_H_PK = bytes.fromhex(
     "4c69624e61434c504b3aca9c493f737c67ecacba22f75974a176bb9e73f48f375d53536b8b4a082b4308e2ba9bad0af305536cba9a4c3de9352a10ed9e9afdddae3a95b8203133f3311a"
@@ -110,7 +110,7 @@ PEER_M_PK = bytes.fromhex(
 
 
 # ===========================================================================
-# Hash / PoW helpers  (replaces the missing `practice` module)
+# Hash / PoW helpers
 # ===========================================================================
 def sha256(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
@@ -124,15 +124,16 @@ def count_leading_zeros(hash_int: int) -> int:
 def header_bytes(prev_hash: bytes, txs_hash: bytes, timestamp: int, difficulty: int, nonce: int) -> bytes:
     """84-byte block header in the exact spec order."""
     return (
-        prev_hash                              # 32 bytes
-        + txs_hash                             # 32 bytes
-        + timestamp.to_bytes(8, "big")         # uint64 BE
-        + difficulty.to_bytes(4, "big")        # uint32 BE
-        + nonce.to_bytes(8, "big")             # uint64 BE
+        prev_hash # 32 bytes
+        + txs_hash # 32 bytes
+        + timestamp.to_bytes(8, "big") # uint64 BE
+        + difficulty.to_bytes(4, "big") # uint32 BE
+        + nonce.to_bytes(8, "big") # uint64 BE
     )
 
 
 def tx_hash(sender_key: bytes, data: bytes, timestamp: int, signature: bytes) -> bytes:
+    """32-byte hash of a transaction, used for the block's body commitment."""
     return sha256(sender_key + data + timestamp.to_bytes(8, "big") + signature)
 
 
@@ -142,6 +143,7 @@ def compute_txs_hash(tx_hashes: list) -> bytes:
 
 
 def short(b: bytes) -> str:
+    """Returns the first 12 hex characters of a hash for easy reading in logging."""
     return b.hex()[:12]
 
 
@@ -149,6 +151,10 @@ def short(b: bytes) -> str:
 # Data model
 # ===========================================================================
 class Transaction:
+    """
+    This is the transaction data model, transactions received from the server are transformed to this format and stored
+    in the mempool.
+    """
     def __init__(self, sender_key: bytes, data: bytes, timestamp: int, signature: bytes, txh: bytes):
         self.sender_key = sender_key
         self.data = data
@@ -158,6 +164,9 @@ class Transaction:
 
 
 class Block:
+    """
+    This is the block data model. The chain is a list of these Block objects, and what is gossipped between nodes.
+    """
     def __init__(self, height, prev_hash, txs_hash, block_hash, timestamp, difficulty, nonce):
         self.height = height
         self.prev_hash = prev_hash
@@ -178,6 +187,7 @@ class Chain:
     @staticmethod
     def _genesis() -> Block:
         # Deterministic block 0 reproduced identically by every node.
+        # It is a synthetic block with no transactions, a zero prev_hash, and a zero txs_hash.
         prev = b"\x00" * 32
         txsh = sha256(b"")
         ts, diff, nonce = 0, 0, 0
@@ -193,7 +203,16 @@ class Chain:
         self.blocks.append(block)
 
     def validate_block(self, block: Block, parent: Block) -> bool:
-        """Validate a block against its parent: hash, PoW, link, body commitment."""
+        """Validate a block against its parent: hash, PoW, link, body commitment.
+
+        Checks the four things every block must satisfy: header integrity,
+        proof-of-work, parent link, and body commitment.
+
+        NO transaction signature checks here: blocks travel between peers carrying
+        only tx_hashes, never the full transactions, so the raw data a signature
+        check needs isn't available at this point. Signatures are verified only
+        once, when a tx is admitted (SubmitTx / TxGossip).
+        """
         if block.block_hash != sha256(header_bytes(
                 block.prev_hash, block.txs_hash, block.timestamp, block.difficulty, block.nonce)):
             return False
@@ -207,8 +226,7 @@ class Chain:
 
 
 # ===========================================================================
-# Payloads  --  to_pack_list tuples are (format, value); from_unpack_list args
-# follow format_list order.
+# Payloads: For messages sent to/from the server and between peers
 # ===========================================================================
 
 # ---- Registration overlay ----
@@ -340,7 +358,7 @@ _BLOCK_FORMAT = ["q", "varlenH", "varlenH", "q", "q", "q", "varlenH", "varlenH"]
 
 
 class _BlockFields(Payload):
-    """Mixin holding the common 8-field block layout."""
+    """Shared wire layout for every message that makes use of a full block."""
     format_list = _BLOCK_FORMAT
 
     def __init__(self, height, prev_hash, txs_hash, timestamp, difficulty, nonce, block_hash, tx_hashes):
@@ -364,15 +382,15 @@ class _BlockFields(Payload):
         return cls(height, prev_hash, txs_hash, timestamp, difficulty, nonce, block_hash, tx_hashes)
 
 
-class BlockResponse(_BlockFields):      # server query reply
+class BlockResponse(_BlockFields): # server query reply
     msg_id = 6
 
 
-class NewBlock(_BlockFields):           # inter-peer block announcement
+class NewBlock(_BlockFields): # inter-peer block announcement
     msg_id = 7
 
 
-class GetFullChain(Payload):            # ask a peer for their whole chain
+class GetFullChain(Payload): # ask a peer for their whole chain
     msg_id = 8
     format_list = ["q"]
 
@@ -388,7 +406,7 @@ class GetFullChain(Payload):            # ask a peer for their whole chain
         return cls(from_height)
 
 
-class ChainBlock(_BlockFields):         # one streamed block of a full-chain reply
+class ChainBlock(_BlockFields): # one streamed block of a full-chain reply
     msg_id = 9
 
 
@@ -403,10 +421,10 @@ class TxGossip(Payload):
 
     def __init__(self, sender_key, data, timestamp, signature):
         super().__init__()
-        self.sender_key = sender_key
-        self.data = data
-        self.timestamp = timestamp
-        self.signature = signature
+        self.sender_key = sender_key # public key of the sender, used to verify the signature and to compute the tx_hash
+        self.data = data # payload, signed with sender_key
+        self.timestamp = timestamp # distinguishes transactions with the same sender_key and data, included in signing
+        self.signature = signature # for signature verification
 
     def to_pack_list(self):
         return [("varlenH", self.sender_key), ("varlenH", self.data),
@@ -421,6 +439,11 @@ class TxGossip(Payload):
 # Registration overlay community
 # ===========================================================================
 class RegistrationCommunity(Community, PeerObserver):
+    """
+    This community is used to register the group with the server.
+    Only one node needs to do this, in the started() method.
+    All nodes will discover the server and the teammates, but will not register.
+    """
     community_id = REGISTRATION_COMMUNITY_ID
 
     def __init__(self, settings: CommunitySettings):
@@ -457,6 +480,7 @@ class RegistrationCommunity(Community, PeerObserver):
             self.server_peer = None
 
     def _try_register(self) -> None:
+        """Send a RegisterBlockchain message to the server."""
         if self.registered or self.server_peer is None:
             return
         self.ez_send(self.server_peer, RegisterBlockchain(GROUP_ID, BLOCKCHAIN_COMMUNITY_ID))
@@ -464,6 +488,7 @@ class RegistrationCommunity(Community, PeerObserver):
 
     @lazy_wrapper(RegisterResponse)
     def on_register_response(self, peer: Peer, payload: RegisterResponse) -> None:
+        """Handle the server's reply to our registration attempt."""
         print(f"[reg] response success={payload.success} message={payload.message}")
         if payload.success:
             self.registered = True
@@ -486,12 +511,13 @@ class BlockchainCommunity(Community, PeerObserver):
         self.add_message_handler(TxGossip.msg_id, self.on_tx_gossip)
 
         self.chain = Chain()
-        self.seen_txs = {}          # tx_hash -> Transaction (everything we ever accepted)
-        self.sync_buffer = {}       # height -> Block (incoming full-chain stream)
-        self.mining_generation = 0  # bumped whenever the tip changes -> aborts in-flight mining
+        self.seen_txs = {} # tx_hash -> Transaction (everything we ever accepted)
+        self.sync_buffer = {} # height -> Block (incoming full-chain stream)
+        self.mining_generation = 0 # bumped whenever the tip changes -> aborts in-flight mining
         self.teammates = []
 
     def started(self):
+        """Start the community, register as a peer observer, and start mining in a background task."""
         self.network.add_peer_observer(self)
         self.register_anonymous_task("mine_loop", self._mine_loop)
         print(f"[chain] BlockchainCommunity started, genesis={short(self.chain.tip().block_hash)}")
@@ -524,16 +550,19 @@ class BlockchainCommunity(Community, PeerObserver):
         return [p for p in self.get_peers() if p.public_key.key_to_bin() != SERVER_PUBLIC_KEY]
 
     def _broadcast(self, payload: Payload) -> None:
+        """Send a payload to all teammates."""
         for p in self._teammates():
             self.ez_send(p, payload)
 
     @staticmethod
     def _block_payload(cls, block: Block):
+        """Convert a Block to a payload of type cls (BlockResponse, NewBlock, or ChainBlock)."""
         return cls(block.height, block.prev_hash, block.txs_hash, block.timestamp,
                    block.difficulty, block.nonce, block.block_hash, b"".join(block.tx_hashes))
 
     @staticmethod
     def _block_from_payload(p) -> Block:
+        """Convert a payload of type _BlockFields (BlockResponse, NewBlock, or ChainBlock) to a Block."""
         b = Block(p.height, p.prev_hash, p.txs_hash, p.block_hash, p.timestamp, p.difficulty, p.nonce)
         b.tx_hashes = [p.tx_hashes[i:i + 32] for i in range(0, len(p.tx_hashes), 32)]
         b.txs = []
@@ -541,6 +570,7 @@ class BlockchainCommunity(Community, PeerObserver):
 
     # ---- mempool helpers ----
     def _drop_included(self, block: Block) -> None:
+        """Remove from the mempool any txs that were included in a block we just accepted."""
         for th in block.tx_hashes:
             self.chain.mempool.pop(th, None)
 
@@ -557,6 +587,7 @@ class BlockchainCommunity(Community, PeerObserver):
     # ---- signature verification ----
     @staticmethod
     def _valid_tx_signature(sender_key, data, timestamp, signature) -> bool:
+        """Verify a transaction's signature using the sender's public key."""
         try:
             pub = default_eccrypto.key_from_public_bin(sender_key)
             signed = sender_key + data + timestamp.to_bytes(8, "big")
@@ -570,8 +601,10 @@ class BlockchainCommunity(Community, PeerObserver):
         if not self._valid_tx_signature(sender_key, data, timestamp, signature):
             return None
         th = tx_hash(sender_key, data, timestamp, signature)
+        # if seen, we will still send a success response to the server
         if th not in self.seen_txs:
             tx = Transaction(sender_key, data, timestamp, signature, th)
+            # mark it as seen, add it to the mempool and share with others
             self.seen_txs[th] = tx
             self.chain.mempool[th] = tx
             self._broadcast(TxGossip(sender_key, data, timestamp, signature))
@@ -580,6 +613,7 @@ class BlockchainCommunity(Community, PeerObserver):
     # ===================== server query handlers =====================
     @lazy_wrapper(SubmitTx)
     def on_submit_tx(self, peer: Peer, payload: SubmitTx) -> None:
+        """Handle a SubmitTx request from the server, verify the signature, and add to mempool if valid."""
         th = self._accept_tx(payload.sender_key, payload.data, payload.timestamp, payload.signature)
         if th is not None:
             print(f"[chain] tx accepted {short(th)} (mempool={len(self.chain.mempool)})")
@@ -608,6 +642,7 @@ class BlockchainCommunity(Community, PeerObserver):
 
     @lazy_wrapper(NewBlock)
     def on_new_block(self, peer: Peer, payload: NewBlock) -> None:
+        """Handle a NewBlock announcement from a peer, validate it, and adopt it if it extends our tip or is a better fork."""
         block = self._block_from_payload(payload)
         tip = self.chain.tip()
 
@@ -635,6 +670,7 @@ class BlockchainCommunity(Community, PeerObserver):
         # else: block is behind us (or a duplicate) -> ignore.
 
     def _maybe_swap_tip(self, block: Block) -> None:
+        """If the incoming block is a sibling of our tip, adopt it if its hash is smaller (deterministic tie-break)."""
         tip = self.chain.tip()
         if tip.height < 1:
             return
@@ -704,6 +740,7 @@ class BlockchainCommunity(Community, PeerObserver):
 
     # ===================== mining =====================
     def _build_candidate(self) -> Block:
+        """Build a candidate block extending the current tip, including up to TXS_PER_BLOCK from the mempool."""
         tip = self.chain.tip()
         txs = list(self.chain.mempool.values())[:TXS_PER_BLOCK]
         tx_hashes = [t.tx_hash for t in txs]
@@ -738,7 +775,9 @@ class BlockchainCommunity(Community, PeerObserver):
         await asyncio.sleep(MINE_START_DELAY)
         while True:
             generation = self.mining_generation
+            # build our candidate block
             candidate = self._build_candidate()
+            # run the PoW search, yielding every MINE_CHUNK hashes and aborting if the tip changes (generation incremented)
             found = await self._search(candidate, generation)
             if found is not None and generation == self.mining_generation:
                 self._accept_local_block(found)
@@ -748,12 +787,16 @@ class BlockchainCommunity(Community, PeerObserver):
         tip = self.chain.tip()
         if block.height != tip.height + 1 or block.prev_hash != tip.block_hash:
             return                                    # tip moved while we searched
+        # validate the block fully before accepting and broadcasting, even though we
+        # built it ourselves: the search only guarantees the hash and parent link.
         if not self.chain.validate_block(block, tip):
             return
         self.chain.append_block(block)
         self.mining_generation += 1
+        # remove from the mempool
         self._drop_included(block)
         print(f"[mine] +block h={block.height} {short(block.block_hash)} txs={len(block.tx_hashes)}")
+        # broadcast our new block!
         self._broadcast(self._block_payload(NewBlock, block))
 
 
@@ -767,6 +810,7 @@ async def start_client():
     # compress unsupported curve errors from other nodes
     install_unsupported_curve_filter()
 
+    # set up IPv8
     builder = ConfigBuilder().clear_keys().clear_overlays()
     builder.add_key("my peer", "curve25519", KEY_PATH)
     builder.set_port(PORT)
