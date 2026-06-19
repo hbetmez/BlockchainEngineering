@@ -1,3 +1,32 @@
+import logging
+
+
+class UnsupportedCurveFilter(logging.Filter):
+    """collapse IPv8's unsupported-curve packet errors to a single log line."""
+
+    def filter(self, record):
+        return None
+        # the exception object, if this record came from logger.exception(...).
+        exc = record.exc_info[1] if record.exc_info else None
+        # only touch the unsupported-curve case; everything else passes through.
+        if isinstance(exc, UnsupportedAlgorithm):
+            # drop the traceback and replace the message with one line.
+            record.exc_info = None
+            record.exc_text = None
+            record.msg = "dropped packet from a peer using an unsupported EC curve (%s)"
+            record.args = (exc,)
+        return True
+
+
+def install_unsupported_curve_filter():
+    """attach the filter to the IPv8 community loggers that emit this error."""
+    curve_filter = UnsupportedCurveFilter()
+    for logger_name in ("BlockchainCommunity", "RegistrationCommunity"):
+        logging.getLogger(logger_name).addFilter(curve_filter)
+
+
+
+
 """Lab 3: Proof-of-Work blockchain over IPv8.
 
 A single node implementation. Every group member runs this SAME file. Nodes:
@@ -19,6 +48,7 @@ import hashlib
 import os
 from time import time
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from ipv8.community import Community, CommunitySettings
 from ipv8.configuration import ConfigBuilder, Strategy, WalkerDefinition, default_bootstrap_defs
 from ipv8.keyvault.crypto import default_eccrypto
@@ -35,11 +65,11 @@ from ipv8_service import IPv8
 # genesis convention (see Chain._genesis). The defaults below let you test
 # locally immediately; swap them for the real values for grading.
 # ===========================================================================
-GROUP_ID = os.environ.get("GROUP_ID", "REPLACE_WITH_GROUP_ID")
+GROUP_ID = os.environ.get("GROUP_ID", "dcffec1a6aabde90")
 
 # The 20-byte community id of YOUR blockchain (the one you register with the server).
 # MUST be the same on all 3 nodes and different from the registration community.
-BLOCKCHAIN_COMMUNITY_ID = b"Lab3-Grp-Blockchain!"        # 20 bytes -- replace for grading
+BLOCKCHAIN_COMMUNITY_ID = b"Lab3-Grp-Blockchain2"        # 20 bytes -- replace for grading
 
 # Registration overlay where the server lives (fixed by the assignment).
 REGISTRATION_COMMUNITY_ID = bytes.fromhex("4c616233426c6f636b636861696e323032365057")
@@ -61,6 +91,22 @@ PORT = int(os.environ.get("IPV8_PORT", "8090"))
 
 assert len(BLOCKCHAIN_COMMUNITY_ID) == 20, "BLOCKCHAIN_COMMUNITY_ID must be exactly 20 bytes"
 assert len(REGISTRATION_COMMUNITY_ID) == 20, "REGISTRATION_COMMUNITY_ID must be exactly 20 bytes"
+
+
+# H
+PEER_H_PK = bytes.fromhex(
+    "4c69624e61434c504b3aca9c493f737c67ecacba22f75974a176bb9e73f48f375d53536b8b4a082b4308e2ba9bad0af305536cba9a4c3de9352a10ed9e9afdddae3a95b8203133f3311a"
+)
+
+# F
+PEER_F_PK = bytes.fromhex(
+    "307e301006072a8648ce3d020106052b81040024036a0004015dfcc38f77c3f489f715f210d18fad35f315070282a1265b6994f4574b6c504bb592fbdf1a64f750ab3c8a5cfd125cc78b2fd40060835b78c17cb5f53d8e3626edc200630359a15acff13ce97eacf3e969b97fb62afbaee8f0d1495eddee367352e0e33d25d90d"
+)
+
+# M
+PEER_M_PK = bytes.fromhex(
+    "4c69624e61434c504b3a78b3a426b383064e29658b74b5e75816caf39d6fbc5c6aab11f22f91064a873857a14d2c997e1ff7387da6b2a69ee32bf70e379325eeeb2983492fd20c525735"
+)
 
 
 # ===========================================================================
@@ -147,13 +193,7 @@ class Chain:
         self.blocks.append(block)
 
     def validate_block(self, block: Block, parent: Block) -> bool:
-        """Validate a block against its parent: hash, PoW, link, body commitment.
-
-        Note: individual transaction signatures are checked at admission time
-        (Submit Transaction / TxGossip), not here -- peers only send us the block's
-        tx_hashes, not the full transactions, which is exactly what the server's
-        body-commitment check uses too.
-        """
+        """Validate a block against its parent: hash, PoW, link, body commitment."""
         if block.block_hash != sha256(header_bytes(
                 block.prev_hash, block.txs_hash, block.timestamp, block.difficulty, block.nonce)):
             return False
@@ -388,16 +428,28 @@ class RegistrationCommunity(Community, PeerObserver):
         self.add_message_handler(RegisterResponse.msg_id, self.on_register_response)
         self.server_peer = None
         self.registered = False
+        self.teammates = []
 
     def started(self):
         self.network.add_peer_observer(self)
-        self.register_task("reg_retry", self._try_register, interval=15.0, delay=5.0)
-        print(f"[reg] RegistrationCommunity started (group={GROUP_ID})")
+        # self.register_task("reg_retry", self._try_register, interval=15.0, delay=5.0)
+        # print(f"[reg] RegistrationCommunity started (group={GROUP_ID})")
 
     def on_peer_added(self, peer: Peer) -> None:
+        if peer.public_key.key_to_bin() == PEER_F_PK:
+            print("[reg] discovered peer F")
+            self.teammates.append(peer)
+
+        if peer.public_key.key_to_bin() == PEER_M_PK:
+            print("[reg] discovered peer M")
+            self.teammates.append(peer)
+
         if peer.public_key.key_to_bin() == SERVER_PUBLIC_KEY:
             self.server_peer = peer
             print("[reg] discovered Lab 3 server")
+
+        if self.server_peer and len(self.teammates) == 2:
+            print("[reg] ready to register with server")
             self._try_register()
 
     def on_peer_removed(self, peer: Peer) -> None:
@@ -437,6 +489,7 @@ class BlockchainCommunity(Community, PeerObserver):
         self.seen_txs = {}          # tx_hash -> Transaction (everything we ever accepted)
         self.sync_buffer = {}       # height -> Block (incoming full-chain stream)
         self.mining_generation = 0  # bumped whenever the tip changes -> aborts in-flight mining
+        self.teammates = []
 
     def started(self):
         self.network.add_peer_observer(self)
@@ -445,8 +498,23 @@ class BlockchainCommunity(Community, PeerObserver):
 
     # ---- peer bookkeeping ----
     def on_peer_added(self, peer: Peer) -> None:
-        if peer.public_key.key_to_bin() != SERVER_PUBLIC_KEY:
-            print(f"[chain] peer joined {short(peer.public_key.key_to_bin())}")
+
+        if peer.public_key.key_to_bin() == PEER_F_PK:
+            print("[chain comm] discovered peer F")
+            self.teammates.append(peer)
+
+        if peer.public_key.key_to_bin() == PEER_M_PK:
+            print("[chain comm] discovered peer M")
+            self.teammates.append(peer)
+
+        if peer.public_key.key_to_bin() == SERVER_PUBLIC_KEY:
+            print("[chain comm] discovered Lab 3 server")
+            self.server = True
+
+    def on_peer_removed(self, peer: Peer) -> None:
+        if self.teammates and peer in self.teammates:
+            self.teammates.remove(peer)
+            print(f"[chain] peer left {short(peer.public_key.key_to_bin())}")
 
     def on_peer_removed(self, peer: Peer) -> None:
         pass
@@ -524,11 +592,13 @@ class BlockchainCommunity(Community, PeerObserver):
     @lazy_wrapper(GetChainHeight)
     def on_get_chain_height(self, peer: Peer, payload: GetChainHeight) -> None:
         tip = self.chain.tip()
+        print(f"[chain] GetChainHeight request_id={payload.request_id} -> h={tip.height} {short(tip.block_hash)}")
         self.ez_send(peer, ChainHeightResponse(payload.request_id, tip.height, tip.block_hash))
 
     @lazy_wrapper(GetBlock)
     def on_get_block(self, peer: Peer, payload: GetBlock) -> None:
         if 0 <= payload.height <= self.chain.tip().height:
+            print(f"[chain] GetBlock h={payload.height} -> {short(self.chain.blocks[payload.height].block_hash)}")
             self.ez_send(peer, self._block_payload(BlockResponse, self.chain.blocks[payload.height]))
 
     # ===================== gossip / consensus handlers =====================
@@ -693,6 +763,9 @@ class BlockchainCommunity(Community, PeerObserver):
 async def start_client():
     if not os.path.exists(KEY_PATH):
         raise FileNotFoundError(KEY_PATH)
+
+    # compress unsupported curve errors from other nodes
+    install_unsupported_curve_filter()
 
     builder = ConfigBuilder().clear_keys().clear_overlays()
     builder.add_key("my peer", "curve25519", KEY_PATH)

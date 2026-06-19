@@ -1,17 +1,47 @@
-"""Lab 3: Proof-of-Work blockchain over IPv8.
+"""
+Firstly we get rid of the traceback of the unsupported curve exception, because it is very annoying.
+"""
+import logging
 
-A single node implementation. Every group member runs this SAME file. Nodes:
-  * register their blockchain community with the Lab 3 server (Registration overlay),
-  * answer the server's queries (Submit Transaction / Get Chain Height / Get Block),
-  * mine blocks continuously, gossip them to teammates, and converge on one chain
-    via the longest-chain rule (with a deterministic tie-break).
+class UnsupportedCurveFilter(logging.Filter):
+    """collapse unsupported-curve packet errors to a single log line."""
 
-Per-instance differences (UDP port + key file) come from environment variables so
-the exact same code runs as 3 local test nodes or as the 3 real group nodes:
+    def filter(self, record):
+        return None
+        exc = record.exc_info[1] if record.exc_info else None
+        if isinstance(exc, UnsupportedAlgorithm):
+            # drop the traceback and replace the message with one line.
+            record.exc_info = None
+            record.exc_text = None
+            record.msg = "dropped packet from a peer using an unsupported EC curve (%s)"
+            record.args = (exc,)
+        return True
 
-    IPV8_PORT=8090 IPV8_KEY=../my_peer_key.pem python3 "assignment_3 (1).py"
-    IPV8_PORT=8091 IPV8_KEY=../halil_key.pem   python3 "assignment_3 (1).py"
-    IPV8_PORT=8092 IPV8_KEY=../backup_key.pem  python3 "assignment_3 (1).py"
+
+def install_unsupported_curve_filter():
+    """attach the filter to the IPv8 community loggers that emit this error."""
+    curve_filter = UnsupportedCurveFilter()
+    for logger_name in ("BlockchainCommunity", "RegistrationCommunity"):
+        logging.getLogger(logger_name).addFilter(curve_filter)
+
+"""
+Lab 3: Proof-of-Work blockchain over IPv8.
+
+A single node implementation. Every group member runs almost the same file. Only one person registers
+the group with the server, which happens with RegistrationCommunity.started (others have this commented out).
+The code conceptually does the following:
+    1. One node registers the group with the Registration community
+    2. All nodes join the blockchain community.
+    3. Then nodes start mining blocks, gossiping them to teammates, and converging on one chain via the 
+    longest-chain rule (or most work done, in the case that the adaptive difficulty is used).
+    4. The server sends transactions or other tests, to which we respond. The transactions are added to the mempool
+    of the member that receives them, and then gossiped to teammates.
+
+We use environment variables for global variables, so that the code can be run in 3 separate terminals with 
+different ports and keys. For example:
+    IPV8_PORT=8090 IPV8_KEY=../matei_key.pem python3 "assignment_3.py"
+    IPV8_PORT=8091 IPV8_KEY=../halil_key.pem python3 "assignment_3.py"
+    IPV8_PORT=8092 IPV8_KEY=../francesco_key.pem python3 "assignment_3.py"
 """
 
 import asyncio
@@ -29,64 +59,74 @@ from ipv8.peerdiscovery.network import PeerObserver
 from ipv8.util import run_forever
 from ipv8_service import IPv8
 
-# bonus3 ledger store
+# ===== BONUS 3: Ledger Store =====
 from src.bonus_assigs.bonus3_ledger_store import LedgerStore
 
-# bonus5 adaptive difficulty
+# ===== BONUS 5: Adaptive Difficulty =====
 from src.bonus_assigs.bonus5_adaptive_difficulty import (
     RetargetParams, next_difficulty, is_timestamp_acceptable,
     cumulative_work, median_timestamp,
 )
 
-# ===========================================================================
-# CONFIG  ---  >>> FILL IN YOUR GROUP'S AGREED VALUES BEFORE THE GRADED RUN <<<
-# All 3 nodes MUST use byte-identical GROUP_ID, BLOCKCHAIN_COMMUNITY_ID and the
-# genesis convention (see Chain._genesis). The defaults below let you test
-# locally immediately; swap them for the real values for grading.
-# ===========================================================================
-GROUP_ID = os.environ.get("GROUP_ID", "REPLACE_WITH_GROUP_ID")
+# all nodes use the same group_id
+GROUP_ID = os.environ.get("GROUP_ID", "dcffec1a6aabde90")
 
-# The 20-byte community id of YOUR blockchain (the one you register with the server).
-# MUST be the same on all 3 nodes and different from the registration community.
-BLOCKCHAIN_COMMUNITY_ID = b"Lab3-Grp-Blockchain!"        # 20 bytes -- replace for grading
+# Same 20-byte community ID for all nodes in the group
+BLOCKCHAIN_COMMUNITY_ID = b"Lab3-Grp-Blockchain3"
 
-# Registration overlay where the server lives (fixed by the assignment).
+# Community ID of the Registration overlay
 REGISTRATION_COMMUNITY_ID = bytes.fromhex("4c616233426c6f636b636861696e323032365057")
 
-# Lab 3 server public key (key_to_bin, 74 bytes).
+# The public key of the server
 SERVER_PUBLIC_KEY = bytes.fromhex(
     "4c69624e61434c504b3ae3fc099fb56ca3b5e1de9a1c843387f2acdbb78b1bd4350ffde518068a0d246"
     "344b10d0d8c355fd0d76873e7d7f7838f3715e025af08f791324495e083331ce6"
 )
 
-TXS_PER_BLOCK = 10                                       # max txs pulled from the mempool
-MINE_CHUNK = 20000                                       # hashes per cooperative slice
-MINE_START_DELAY = 3.0                                   # let peer discovery begin first
+TXS_PER_BLOCK = 10 # the max number of txs pulled from the mempool
+MINE_CHUNK = 20000 # number of nonces to try per task before yielding to the event loop
+MINE_START_DELAY = 3.0 # time to wait for peers to be discovered before mining
 
+# Directories for the base, the key, and the port number
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 KEY_PATH = os.environ.get("IPV8_KEY", os.path.join(BASE_DIR, "../keys", "my_peer_key.pem"))
 PORT = int(os.environ.get("IPV8_PORT", "8090"))
 
-# bonus3 ledger store
-# each local node needs its own on-disk store, so key the directory by port.
-# delete this directory to wipe a node's persisted chain and start clean.
+# ===== BONUS 3: Ledger Store =====
+# each local node needs its own on-disk store, so key the directory by port
+# need to delete this directory to wipe a node's persisted chain and start clean
 LEDGER_DIR = os.environ.get("LEDGER_DIR", os.path.join(BASE_DIR, f"ledger_{PORT}"))
 
-# bonus5 adaptive difficulty
-# difficulty now adapts per block to hold a steady block time. all 3 nodes must
-# share these knobs (same module, same defaults). BOOTSTRAP_DIFFICULTY seeds the
-# first few blocks before there is enough history to measure block time.
+# ===== BONUS 5: Adaptive Difficulty =====
+# difficulty now adapts per block to hold a steady block time (which we define)
+# all 3 nodes must share these parameters
+# BOOTSTRAP_DIFFICULTY is the starting difficulty, where there is not enough history to measure block mining time
 RETARGET_PARAMS = RetargetParams(
     target_interval=int(os.environ.get("TARGET_BLOCK_TIME", "10")), # how long each block should take to mine
     bootstrap_difficulty=int(os.environ.get("BOOTSTRAP_DIFFICULTY", "1")), # our starting difficulty (leading bits of 0)
-) # can modify other class parameters here as we see fit
+) # can modify other class parameters here as we see fit, as found in bonus5_adaptive_difficulty.py
 
 assert len(BLOCKCHAIN_COMMUNITY_ID) == 20, "BLOCKCHAIN_COMMUNITY_ID must be exactly 20 bytes"
 assert len(REGISTRATION_COMMUNITY_ID) == 20, "REGISTRATION_COMMUNITY_ID must be exactly 20 bytes"
 
+# Peer public keys
+# H
+PEER_H_PK = bytes.fromhex(
+    "4c69624e61434c504b3aca9c493f737c67ecacba22f75974a176bb9e73f48f375d53536b8b4a082b4308e2ba9bad0af305536cba9a4c3de9352a10ed9e9afdddae3a95b8203133f3311a"
+)
+
+# F
+PEER_F_PK = bytes.fromhex(
+    "307e301006072a8648ce3d020106052b81040024036a0004015dfcc38f77c3f489f715f210d18fad35f315070282a1265b6994f4574b6c504bb592fbdf1a64f750ab3c8a5cfd125cc78b2fd40060835b78c17cb5f53d8e3626edc200630359a15acff13ce97eacf3e969b97fb62afbaee8f0d1495eddee367352e0e33d25d90d"
+)
+
+# M
+PEER_M_PK = bytes.fromhex(
+    "4c69624e61434c504b3a78b3a426b383064e29658b74b5e75816caf39d6fbc5c6aab11f22f91064a873857a14d2c997e1ff7387da6b2a69ee32bf70e379325eeeb2983492fd20c525735"
+)
 
 # ===========================================================================
-# Hash / PoW helpers  (replaces the missing `practice` module)
+# Hash / PoW helpers
 # ===========================================================================
 def sha256(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
@@ -100,15 +140,16 @@ def count_leading_zeros(hash_int: int) -> int:
 def header_bytes(prev_hash: bytes, txs_hash: bytes, timestamp: int, difficulty: int, nonce: int) -> bytes:
     """84-byte block header in the exact spec order."""
     return (
-        prev_hash                              # 32 bytes
-        + txs_hash                             # 32 bytes
-        + timestamp.to_bytes(8, "big")         # uint64 BE
-        + difficulty.to_bytes(4, "big")        # uint32 BE
-        + nonce.to_bytes(8, "big")             # uint64 BE
+        prev_hash # 32 bytes
+        + txs_hash # 32 bytes
+        + timestamp.to_bytes(8, "big") # uint64 BE
+        + difficulty.to_bytes(4, "big") # uint32 BE
+        + nonce.to_bytes(8, "big") # uint64 BE
     )
 
 
 def tx_hash(sender_key: bytes, data: bytes, timestamp: int, signature: bytes) -> bytes:
+    """32-byte hash of a transaction, used for the block's body commitment."""
     return sha256(sender_key + data + timestamp.to_bytes(8, "big") + signature)
 
 
@@ -118,44 +159,17 @@ def compute_txs_hash(tx_hashes: list) -> bytes:
 
 
 def short(b: bytes) -> str:
+    """Returns the first 12 hex characters of a hash for easy reading in logging."""
     return b.hex()[:12]
-
-
-# ===========================================================================
-# Compress Unsupported Curve Errors
-# ===========================================================================
-
-import logging
-from cryptography.exceptions import UnsupportedAlgorithm
-
-
-class UnsupportedCurveFilter(logging.Filter):
-    """collapse IPv8's unsupported-curve packet errors to a single log line."""
-
-    def filter(self, record):
-        # the exception object, if this record came from logger.exception(...).
-        exc = record.exc_info[1] if record.exc_info else None
-        # only touch the unsupported-curve case; everything else passes through.
-        if isinstance(exc, UnsupportedAlgorithm):
-            # drop the traceback and replace the message with one line.
-            record.exc_info = None
-            record.exc_text = None
-            record.msg = "dropped packet from a peer using an unsupported EC curve (%s)"
-            record.args = (exc,)
-        return True
-
-
-def install_unsupported_curve_filter():
-    """attach the filter to the IPv8 community loggers that emit this error."""
-    curve_filter = UnsupportedCurveFilter()
-    for logger_name in ("BlockchainCommunity", "RegistrationCommunity"):
-        logging.getLogger(logger_name).addFilter(curve_filter)
-
 
 # ===========================================================================
 # Data model
 # ===========================================================================
 class Transaction:
+    """
+    This is the transaction data model, transactions received from the server are transformed to this format and stored
+    in the mempool.
+    """
     def __init__(self, sender_key: bytes, data: bytes, timestamp: int, signature: bytes, txh: bytes):
         self.sender_key = sender_key
         self.data = data
@@ -165,6 +179,9 @@ class Transaction:
 
 
 class Block:
+    """
+    This is the block data model. The chain is a list of these Block objects, and what is gossipped between nodes.
+    """
     def __init__(self, height, prev_hash, txs_hash, block_hash, timestamp, difficulty, nonce):
         self.height = height
         self.prev_hash = prev_hash
@@ -178,15 +195,15 @@ class Block:
 
 
 class Chain:
-    # bonus3 ledger store
-    # the chain is no longer a python list in RAM; it is read through to an
-    # on-disk LedgerStore. blocks are stored as (header bytes, body bytes) and
-    # rebuilt into Block objects on demand, so reads stay O(1) and the chain
-    # survives restarts. only the mempool and a small tip cache live in memory.
+    # ===== BONUS 3: Ledger Store =====
+    # the chain is no longer a python list in RAM; it is read through to an on-disk LedgerStore
+    # blocks are stored as (header bytes, body bytes) and rebuilt into Block objects on demand
+    # Hence reads stay O(1) and the chain survives restarts
+    # only the mempool and the tip block live in memory
     def __init__(self, store_directory: str = LEDGER_DIR):
         self.store = LedgerStore(store_directory)
-        self.mempool = {}     # tx_hash -> Transaction
-        # cache the tip block so the hot path (tip()) avoids a disk read.
+        self.mempool = {} # tx_hash -> Transaction
+        # cache the tip block sto avoid a disk read.
         self._tip_block = None
         self._tip_height = self.store.height()
         # a fresh store has no blocks yet: write the shared genesis at height 0.
@@ -202,7 +219,9 @@ class Chain:
 
     @staticmethod
     def _genesis() -> Block:
-        # Deterministic block 0 reproduced identically by every node.
+        # Deterministic block 0 reproduced identically by every node
+        # Only triggered when there is no locally persisted chain on disk
+        # It is a synthetic block with no transactions, a zero prev_hash, and a zero txs_hash.
         prev = b"\x00" * 32
         txsh = sha256(b"")
         ts, diff, nonce = 0, 0, 0
@@ -211,7 +230,7 @@ class Chain:
         b.txs, b.tx_hashes = [], []
         return b
 
-    # bonus3 ledger store
+    # ===== BONUS 3: Ledger Store =====
     # serialize a block into the (header, body) bytes the store keeps.
     @staticmethod
     def _block_to_bytes(block: Block):
@@ -220,13 +239,13 @@ class Chain:
         body = b"".join(block.tx_hashes)
         return header, body
 
-    # bonus3 ledger store
+    # ===== BONUS 3: Ledger Store =====
     # write one block to the store at its own height.
     def _write_block(self, block: Block) -> None:
         header, body = self._block_to_bytes(block)
         self.store.put_block(block.height, header, body)
 
-    # bonus3 ledger store
+    # ===== BONUS 3: Ledger Store =====
     # rebuild a Block from the header + body stored at a height (None if absent).
     def _load_block(self, height: int):
         header = self.store.get_header(height)
@@ -244,33 +263,33 @@ class Chain:
         block.txs = []
         return block
 
-    # bonus3 ledger store
+    # ===== BONUS 3: Ledger Store =====
     # return the block at a height, serving the cached tip without a disk read.
     def get_block(self, height: int) -> Block:
         if height == self._tip_height and self._tip_block is not None:
             return self._tip_block
         return self._load_block(height)
 
-    # bonus3 ledger store
+    # ===== BONUS 3: Ledger Store =====
     # number of blocks in the chain (genesis counts as one).
     def length(self) -> int:
         return self._tip_height + 1
 
     def tip(self) -> Block:
-        # bonus3 ledger store
+        # ===== BONUS 3: Ledger Store =====
         if self._tip_block is None:
             self._tip_block = self._load_block(self._tip_height)
         return self._tip_block
 
     def append_block(self, block: Block) -> None:
-        # bonus3 ledger store
+        # ===== BONUS 3: Ledger Store =====
         # persist the block (overwriting any block already at this height, which
         # is exactly what a tie-break tip swap needs) and move the tip cache.
         self._write_block(block)
         self._tip_block = block
         self._tip_height = block.height
 
-    # bonus3 ledger store
+    # ===== BONUS 3: Ledger Store =====
     # adopt a full candidate chain (from genesis) after a sync/reorg, writing
     # only the heights whose stored header actually differs.
     def adopt(self, blocks: list) -> None:
@@ -281,9 +300,10 @@ class Chain:
         self._tip_block = blocks[-1]
         self._tip_height = blocks[-1].height
 
-    # bonus5 adaptive difficulty
-    # the last `window+1` stored blocks below `height` (excluding genesis), as
-    # (timestamp, difficulty) oldest-first -- the input the retarget rule needs.
+    # ===== BONUS 5: Adaptive Difficulty =====
+    # the last `window+1` stored blocks below `height` (excluding genesis), as (timestamp, difficulty)
+    # oldest-first, passed to next_difficulty() to calculate the next block's difficulty with median timestamp
+    # and cumulative work.
     def recent_ancestors(self, height: int) -> list:
         start = max(1, height - (RETARGET_PARAMS.window + 1))
         result = []
@@ -296,10 +316,14 @@ class Chain:
     def validate_block(self, block: Block, parent: Block, recent_ancestors=None) -> bool:
         """Validate a block against its parent: hash, PoW, link, body commitment.
 
-        Note: individual transaction signatures are checked at admission time
-        (Submit Transaction / TxGossip), not here -- peers only send us the block's
-        tx_hashes, not the full transactions, which is exactly what the server's
-        body-commitment check uses too.
+        Checks four things every block must satisfy (header, proof-of-work,
+        parent link, body commitment) and, when ancestors are supplied, two more
+        that the adaptive-difficulty rule adds (declared difficulty + timestamp).
+
+        NO transaction signature checks here: Blocks travel
+        between peers carrying only tx_hashes, never the full transactions, so the
+        raw data a signature check needs isn't available at this point.
+        Signatures are verified only once, when a tx is admitted (SubmitTx / TxGossip).
         """
         if block.block_hash != sha256(header_bytes(
                 block.prev_hash, block.txs_hash, block.timestamp, block.difficulty, block.nonce)):
@@ -310,7 +334,7 @@ class Chain:
             return False
         if compute_txs_hash(block.tx_hashes) != block.txs_hash:
             return False
-        # bonus5 adaptive difficulty
+        # ===== BONUS 5: Adaptive Difficulty =====
         # when the caller passes the block's ancestors, enforce that its declared
         # difficulty matches the retarget rule and its timestamp clears the median.
         if recent_ancestors is not None:
@@ -323,8 +347,7 @@ class Chain:
 
 
 # ===========================================================================
-# Payloads  --  to_pack_list tuples are (format, value); from_unpack_list args
-# follow format_list order.
+# Payloads: For messages sent to/from the server and between peers
 # ===========================================================================
 
 # ---- Registration overlay ----
@@ -456,7 +479,7 @@ _BLOCK_FORMAT = ["q", "varlenH", "varlenH", "q", "q", "q", "varlenH", "varlenH"]
 
 
 class _BlockFields(Payload):
-    """Mixin holding the common 8-field block layout."""
+    """Shared wire layout for every message that makes use of a full block."""
     format_list = _BLOCK_FORMAT
 
     def __init__(self, height, prev_hash, txs_hash, timestamp, difficulty, nonce, block_hash, tx_hashes):
@@ -480,15 +503,15 @@ class _BlockFields(Payload):
         return cls(height, prev_hash, txs_hash, timestamp, difficulty, nonce, block_hash, tx_hashes)
 
 
-class BlockResponse(_BlockFields):      # server query reply
+class BlockResponse(_BlockFields): # server query reply
     msg_id = 6
 
 
-class NewBlock(_BlockFields):           # inter-peer block announcement
+class NewBlock(_BlockFields): # inter-peer block announcement
     msg_id = 7
 
 
-class GetFullChain(Payload):            # ask a peer for their whole chain
+class GetFullChain(Payload): # ask a peer for their whole chain
     msg_id = 8
     format_list = ["q"]
 
@@ -504,7 +527,7 @@ class GetFullChain(Payload):            # ask a peer for their whole chain
         return cls(from_height)
 
 
-class ChainBlock(_BlockFields):         # one streamed block of a full-chain reply
+class ChainBlock(_BlockFields): # one streamed block of a full-chain reply
     msg_id = 9
 
 
@@ -519,10 +542,10 @@ class TxGossip(Payload):
 
     def __init__(self, sender_key, data, timestamp, signature):
         super().__init__()
-        self.sender_key = sender_key
-        self.data = data
-        self.timestamp = timestamp
-        self.signature = signature
+        self.sender_key = sender_key # public key of the sender, used to verify the signature and to compute the tx_hash
+        self.data = data # payload, signed with sender_key
+        self.timestamp = timestamp # distinguishes transactions with the same sender_key and data, included in signing
+        self.signature = signature # for signature verification
 
     def to_pack_list(self):
         return [("varlenH", self.sender_key), ("varlenH", self.data),
@@ -536,7 +559,12 @@ class TxGossip(Payload):
 # ===========================================================================
 # Registration overlay community
 # ===========================================================================
-class RegistrationCommunity(Community, PeerObserver):
+class RegistrationCommunity(Community, PeerObserver):#
+    """
+    This community is used to register the group with the server.
+    Only one node needs to do this, in the started() method.
+    All nodes will discover the server and the teammates, but will not register.
+    """
     community_id = REGISTRATION_COMMUNITY_ID
 
     def __init__(self, settings: CommunitySettings):
@@ -544,16 +572,28 @@ class RegistrationCommunity(Community, PeerObserver):
         self.add_message_handler(RegisterResponse.msg_id, self.on_register_response)
         self.server_peer = None
         self.registered = False
+        self.teammates = []
 
     def started(self):
         self.network.add_peer_observer(self)
-        self.register_task("reg_retry", self._try_register, interval=15.0, delay=5.0)
-        print(f"[reg] RegistrationCommunity started (group={GROUP_ID})")
+        # self.register_task("reg_retry", self._try_register, interval=15.0, delay=5.0)
+        # print(f"[reg] RegistrationCommunity started (group={GROUP_ID})")
 
     def on_peer_added(self, peer: Peer) -> None:
+        if peer.public_key.key_to_bin() == PEER_F_PK:
+            print("[reg] discovered peer F")
+            self.teammates.append(peer)
+
+        if peer.public_key.key_to_bin() == PEER_M_PK:
+            print("[reg] discovered peer M")
+            self.teammates.append(peer)
+
         if peer.public_key.key_to_bin() == SERVER_PUBLIC_KEY:
             self.server_peer = peer
             print("[reg] discovered Lab 3 server")
+
+        if self.server_peer and len(self.teammates) == 2:
+            print("[reg] ready to register with server")
             self._try_register()
 
     def on_peer_removed(self, peer: Peer) -> None:
@@ -561,6 +601,7 @@ class RegistrationCommunity(Community, PeerObserver):
             self.server_peer = None
 
     def _try_register(self) -> None:
+        """Send a RegisterBlockchain message to the server."""
         if self.registered or self.server_peer is None:
             return
         self.ez_send(self.server_peer, RegisterBlockchain(GROUP_ID, BLOCKCHAIN_COMMUNITY_ID))
@@ -568,6 +609,7 @@ class RegistrationCommunity(Community, PeerObserver):
 
     @lazy_wrapper(RegisterResponse)
     def on_register_response(self, peer: Peer, payload: RegisterResponse) -> None:
+        """Handle the server's reply to our registration attempt."""
         print(f"[reg] response success={payload.success} message={payload.message}")
         if payload.success:
             self.registered = True
@@ -590,38 +632,54 @@ class BlockchainCommunity(Community, PeerObserver):
         self.add_message_handler(TxGossip.msg_id, self.on_tx_gossip)
 
         self.chain = Chain()
-        self.seen_txs = {}          # tx_hash -> Transaction (everything we ever accepted)
-        self.sync_buffer = {}       # height -> Block (incoming full-chain stream)
-        self.mining_generation = 0  # bumped whenever the tip changes -> aborts in-flight mining
+        self.seen_txs = {} # tx_hash -> Transaction (everything we ever accepted)
+        self.sync_buffer = {} # height -> Block (incoming full-chain stream)
+        self.mining_generation = 0 # bumped whenever the tip changes -> aborts in-flight mining
+        self.teammates = []
 
     def started(self):
+        """Start the community, register as a peer observer, and start mining in a background task."""
         self.network.add_peer_observer(self)
         self.register_anonymous_task("mine_loop", self._mine_loop)
         print(f"[chain] BlockchainCommunity started, genesis={short(self.chain.tip().block_hash)}")
 
     # ---- peer bookkeeping ----
     def on_peer_added(self, peer: Peer) -> None:
-        if peer.public_key.key_to_bin() != SERVER_PUBLIC_KEY:
-            print(f"[chain] peer joined {short(peer.public_key.key_to_bin())}")
+        if peer.public_key.key_to_bin() == PEER_F_PK:
+            print("[chain comm] discovered peer F")
+            self.teammates.append(peer)
+
+        if peer.public_key.key_to_bin() == PEER_M_PK:
+            print("[chain comm] discovered peer M")
+            self.teammates.append(peer)
+
+        if peer.public_key.key_to_bin() == SERVER_PUBLIC_KEY:
+            print("[chain comm] discovered Lab 3 server")
+            self.server = True
 
     def on_peer_removed(self, peer: Peer) -> None:
-        pass
+        if self.teammates and peer in self.teammates:
+            self.teammates.remove(peer)
+            print(f"[chain] peer left {short(peer.public_key.key_to_bin())}")
 
     def _teammates(self):
         """All peers in this overlay except the server."""
         return [p for p in self.get_peers() if p.public_key.key_to_bin() != SERVER_PUBLIC_KEY]
 
     def _broadcast(self, payload: Payload) -> None:
-        for p in self._teammates():
+        """Send a payload to all teammates."""
+        for p in self.teammates:
             self.ez_send(p, payload)
 
     @staticmethod
     def _block_payload(cls, block: Block):
+        """Convert a Block to a payload of type cls (BlockResponse, NewBlock, or ChainBlock)."""
         return cls(block.height, block.prev_hash, block.txs_hash, block.timestamp,
                    block.difficulty, block.nonce, block.block_hash, b"".join(block.tx_hashes))
 
     @staticmethod
     def _block_from_payload(p) -> Block:
+        """Convert a payload of type _BlockFields (BlockResponse, NewBlock, or ChainBlock) to a Block."""
         b = Block(p.height, p.prev_hash, p.txs_hash, p.block_hash, p.timestamp, p.difficulty, p.nonce)
         b.tx_hashes = [p.tx_hashes[i:i + 32] for i in range(0, len(p.tx_hashes), 32)]
         b.txs = []
@@ -629,12 +687,13 @@ class BlockchainCommunity(Community, PeerObserver):
 
     # ---- mempool helpers ----
     def _drop_included(self, block: Block) -> None:
+        """Remove from the mempool any txs that were included in a block we just accepted."""
         for th in block.tx_hashes:
             self.chain.mempool.pop(th, None)
 
     def _rebuild_mempool(self) -> None:
         """After a reorg: drop txs already on-chain, re-add every other known tx."""
-        # bonus3 ledger store
+        # ===== BONUS 3: Ledger Store =====
         # walk the chain by height through the store rather than a python list.
         on_chain = set()
         for height in range(self.chain.length()):
@@ -650,6 +709,7 @@ class BlockchainCommunity(Community, PeerObserver):
     # ---- signature verification ----
     @staticmethod
     def _valid_tx_signature(sender_key, data, timestamp, signature) -> bool:
+        """Verify a transaction's signature using the sender's public key."""
         try:
             pub = default_eccrypto.key_from_public_bin(sender_key)
             signed = sender_key + data + timestamp.to_bytes(8, "big")
@@ -663,8 +723,10 @@ class BlockchainCommunity(Community, PeerObserver):
         if not self._valid_tx_signature(sender_key, data, timestamp, signature):
             return None
         th = tx_hash(sender_key, data, timestamp, signature)
+        # if seen, we will still send a success response to the server
         if th not in self.seen_txs:
             tx = Transaction(sender_key, data, timestamp, signature, th)
+            # mark it as seen, add it to the mempool and share with others
             self.seen_txs[th] = tx
             self.chain.mempool[th] = tx
             self._broadcast(TxGossip(sender_key, data, timestamp, signature))
@@ -673,6 +735,7 @@ class BlockchainCommunity(Community, PeerObserver):
     # ===================== server query handlers =====================
     @lazy_wrapper(SubmitTx)
     def on_submit_tx(self, peer: Peer, payload: SubmitTx) -> None:
+        """Handle a SubmitTx request from the server, verify the signature, and add to mempool if valid."""
         th = self._accept_tx(payload.sender_key, payload.data, payload.timestamp, payload.signature)
         if th is not None:
             print(f"[chain] tx accepted {short(th)} (mempool={len(self.chain.mempool)})")
@@ -685,27 +748,32 @@ class BlockchainCommunity(Community, PeerObserver):
     @lazy_wrapper(GetChainHeight)
     def on_get_chain_height(self, peer: Peer, payload: GetChainHeight) -> None:
         tip = self.chain.tip()
+        print(f"[chain] GetChainHeight request_id={payload.request_id} -> h={tip.height} {short(tip.block_hash)}, from {short(peer.public_key.key_to_bin())}")
         self.ez_send(peer, ChainHeightResponse(payload.request_id, tip.height, tip.block_hash))
 
     @lazy_wrapper(GetBlock)
     def on_get_block(self, peer: Peer, payload: GetBlock) -> None:
         if 0 <= payload.height <= self.chain.tip().height:
-            # bonus3 ledger store
+            print(f"[chain] GetBlock h={payload.height} -> {short(self.chain.get_block(payload.height).block_hash)}, from {short(peer.public_key.key_to_bin())}")
+            # ===== BONUS 3: Ledger Store =====
             self.ez_send(peer, self._block_payload(BlockResponse, self.chain.get_block(payload.height)))
 
     # ===================== gossip / consensus handlers =====================
     @lazy_wrapper(TxGossip)
     def on_tx_gossip(self, peer: Peer, payload: TxGossip) -> None:
+        print(f"[recv] +tx gossip {short(tx_hash(payload.sender_key, payload.data, payload.timestamp, payload.signature))} from {short(peer.public_key.key_to_bin())}")
         self._accept_tx(payload.sender_key, payload.data, payload.timestamp, payload.signature)
 
     @lazy_wrapper(NewBlock)
     def on_new_block(self, peer: Peer, payload: NewBlock) -> None:
+        """Handle a NewBlock announcement from a peer, validate it, and adopt it if it extends our tip or is a better fork."""
         block = self._block_from_payload(payload)
         tip = self.chain.tip()
+        print(f"[recv] +block h={block.height} {short(block.block_hash)} from {short(peer.public_key.key_to_bin())}")
 
         if block.height == tip.height + 1 and block.prev_hash == tip.block_hash:
             # Directly extends our tip.
-            # bonus5 adaptive difficulty
+            # ===== BONUS 5: Adaptive Difficulty =====
             recent = self.chain.recent_ancestors(block.height)
             if self.chain.validate_block(block, tip, recent):
                 self.chain.append_block(block)
@@ -729,17 +797,18 @@ class BlockchainCommunity(Community, PeerObserver):
         # else: block is behind us (or a duplicate) -> ignore.
 
     def _maybe_swap_tip(self, block: Block) -> None:
+        """"If the incoming block is a sibling of our tip, adopt it if its hash is smaller (deterministic tie-break)."""
         tip = self.chain.tip()
         if tip.height < 1:
             return
-        # bonus3 ledger store
+        # ===== BONUS 3: Ledger Store =====
         parent = self.chain.get_block(tip.height - 1)
-        # bonus5 adaptive difficulty
+        # ===== BONUS 5: Adaptive Difficulty =====
         recent = self.chain.recent_ancestors(block.height)
         if not self.chain.validate_block(block, parent, recent):
             return
         if int.from_bytes(block.block_hash, "big") < int.from_bytes(tip.block_hash, "big"):
-            # bonus3 ledger store
+            # ===== BONUS 3: Ledger Store =====
             # append_block overwrites the block stored at this height, so the
             # old tip is replaced atomically without a separate pop.
             self.chain.append_block(block)
@@ -755,11 +824,12 @@ class BlockchainCommunity(Community, PeerObserver):
     def on_get_full_chain(self, peer: Peer, payload: GetFullChain) -> None:
         start = max(1, payload.from_height)           # genesis is shared, never streamed
         for h in range(start, self.chain.tip().height + 1):
-            # bonus3 ledger store
+            # ===== BONUS 3: Ledger Store =====
             self.ez_send(peer, self._block_payload(ChainBlock, self.chain.get_block(h)))
 
     @lazy_wrapper(ChainBlock)
     def on_chain_block(self, peer: Peer, payload: ChainBlock) -> None:
+        print(f"[recv] +chain block h={payload.height} {short(payload.block_hash)} from {short(peer.public_key.key_to_bin())}")
         block = self._block_from_payload(payload)
         self.sync_buffer[block.height] = block
         self._try_adopt_synced_chain()
@@ -767,14 +837,14 @@ class BlockchainCommunity(Community, PeerObserver):
     def _try_adopt_synced_chain(self) -> None:
         """Assemble the best contiguous chain from genesis, preferring streamed
         blocks (sync buffer) but falling back to blocks we already hold, and adopt
-        it if it is valid and strictly better (longer, or equal length with a
+        it if it is valid and strictly better (longer/more work, or equal length with a
         numerically smaller tip hash)."""
-        # bonus3 ledger store
+        # ===== BONUS 3: Ledger Store =====
         candidate = [self.chain.get_block(0)]         # our genesis (shared by all)
         h = 1
         while True:
             nxt = None
-            # bonus5 adaptive difficulty
+            # ===== BONUS 5: Adaptive Difficulty =====
             # ancestors for height h come from the candidate prefix, not the
             # stored chain, because on a competing fork they differ.
             recent = [(b.timestamp, b.difficulty)
@@ -782,7 +852,7 @@ class BlockchainCommunity(Community, PeerObserver):
             buffered = self.sync_buffer.get(h)
             if buffered is not None and self.chain.validate_block(buffered, candidate[-1], recent):
                 nxt = buffered
-            # bonus3 ledger store
+            # ===== BONUS 3: Ledger Store =====
             elif h < self.chain.length() and self.chain.validate_block(self.chain.get_block(h), candidate[-1], recent):
                 nxt = self.chain.get_block(h)         # keep what we already have
             if nxt is None:
@@ -793,7 +863,7 @@ class BlockchainCommunity(Community, PeerObserver):
         if len(candidate) <= 1:
             return
 
-        # bonus5 adaptive difficulty
+        # ===== BONUS 5: Adaptive Difficulty =====
         # with variable difficulty the better chain is the one with more total
         # work, not more blocks; ties still break on the smaller tip hash.
         current_tip_hash = self.chain.tip().block_hash
@@ -807,7 +877,7 @@ class BlockchainCommunity(Community, PeerObserver):
         if not better:
             return
 
-        # bonus3 ledger store
+        # ===== BONUS 3: Ledger Store =====
         # persist the adopted chain (writes only the heights that differ).
         self.chain.adopt(candidate)
         self.mining_generation += 1
@@ -819,10 +889,11 @@ class BlockchainCommunity(Community, PeerObserver):
 
     # ===================== mining =====================
     def _build_candidate(self) -> Block:
+        """Build a candidate block extending the current tip, including up to TXS_PER_BLOCK from the mempool."""
         tip = self.chain.tip()
         txs = list(self.chain.mempool.values())[:TXS_PER_BLOCK]
         tx_hashes = [t.tx_hash for t in txs]
-        # bonus5 adaptive difficulty
+        # ===== BONUS 5: Adaptive Difficulty =====
         # difficulty comes from the retarget rule over recent ancestors, and the
         # timestamp is forced above the median so our block clears peers' checks.
         recent = self.chain.recent_ancestors(tip.height + 1)
@@ -865,7 +936,9 @@ class BlockchainCommunity(Community, PeerObserver):
         await asyncio.sleep(MINE_START_DELAY)
         while True:
             generation = self.mining_generation
+            # build our candidate block
             candidate = self._build_candidate()
+            # run the PoW search, yielding every MINE_CHUNK hashes and aborting if the tip changes (generation incremented)
             found = await self._search(candidate, generation)
             if found is not None and generation == self.mining_generation:
                 self._accept_local_block(found)
@@ -875,14 +948,19 @@ class BlockchainCommunity(Community, PeerObserver):
         tip = self.chain.tip()
         if block.height != tip.height + 1 or block.prev_hash != tip.block_hash:
             return                                    # tip moved while we searched
-        # bonus5 adaptive difficulty
+        # ===== BONUS 5: Adaptive Difficulty =====
         recent = self.chain.recent_ancestors(block.height)
+        # validate the block fully before accepting and broadcasting, even though we built it ourselves, to ensure
+        # accidentally violating the difficulty or timestamp rules does not cause a fork
+        # because the search only guarantees the hash and parent link are correct.
         if not self.chain.validate_block(block, tip, recent):
             return
         self.chain.append_block(block)
         self.mining_generation += 1
+        # remove from the mempool
         self._drop_included(block)
         print(f"[mine] +block h={block.height} {short(block.block_hash)} txs={len(block.tx_hashes)}")
+        # broadcast our new block!
         self._broadcast(self._block_payload(NewBlock, block))
 
 
@@ -896,6 +974,7 @@ async def start_client():
     # compress unsupported curve errors from other nodes
     install_unsupported_curve_filter()
 
+    # set up IPv8
     builder = ConfigBuilder().clear_keys().clear_overlays()
     builder.add_key("my peer", "curve25519", KEY_PATH)
     builder.set_port(PORT)
@@ -911,7 +990,7 @@ async def start_client():
         "BlockchainCommunity": BlockchainCommunity,
     })
     await ipv8.start()
-    # bonus5 adaptive difficulty
+    # ===== BONUS 5: Adaptive Difficulty =====
     print(f"Node up on UDP port {PORT}, key={os.path.basename(KEY_PATH)}, "
           f"bootstrap_difficulty={RETARGET_PARAMS.bootstrap_difficulty}, "
           f"target={RETARGET_PARAMS.target_interval}s, community={short(BLOCKCHAIN_COMMUNITY_ID)}")

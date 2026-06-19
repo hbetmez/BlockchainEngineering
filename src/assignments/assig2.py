@@ -36,7 +36,7 @@ MY_PEER_PK = bytes.fromhex(
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-KEY_PATH = os.path.join(BASE_DIR, "../keys", "halil_key.pem")
+KEY_PATH = os.path.join(BASE_DIR, "../keys", "my_peer_key.pem")
 # ---------------------
 
 # logging
@@ -44,7 +44,7 @@ logging.getLogger("ipv8").setLevel(logging.CRITICAL)
 logging.getLogger("Lab2Community").setLevel(logging.CRITICAL)
 
 
-# logging.getLogger("PoWCommunity").setLevel(logging.CRITICAL)
+logging.getLogger("PoWCommunity").setLevel(logging.CRITICAL)
 
 
 def sign_with_private_key(nonce: bytes):
